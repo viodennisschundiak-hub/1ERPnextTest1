@@ -4,8 +4,9 @@ import unittest
 
 import frappe
 from frappe import ValidationError
-from frappe.tests import IntegrationTestCase
+
+from erpnext.tests.utils import ERPNextTestSuite
 
 
-class TestBankAccount(IntegrationTestCase):
+class TestBankAccount(ERPNextTestSuite):
 	pass
