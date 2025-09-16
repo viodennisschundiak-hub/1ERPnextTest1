@@ -423,6 +423,7 @@ class TestTaxWithholdingCategory(ERPNextTestSuite):
 		for d in reversed(invoices):
 			d.cancel()
 
+	@ERPNextTestSuite.change_settings("Buying Settings", {"allow_multiple_items": 1})
 	def test_tds_calculation_on_net_total_partial_tds(self):
 		frappe.db.set_value(
 			"Supplier", "Test TDS Supplier4", "tax_withholding_category", "Cumulative Threshold TDS"
