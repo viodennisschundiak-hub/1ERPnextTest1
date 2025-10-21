@@ -33,6 +33,7 @@ from erpnext.assets.doctype.asset_depreciation_schedule.asset_depreciation_sched
 	get_depr_schedule,
 )
 from erpnext.controllers.accounts_controller import AccountsController
+from erpnext.setup.utils import get_exchange_rate as _get_exchange_rate
 
 
 class StockAccountInvalidTransaction(frappe.ValidationError):
@@ -358,88 +359,146 @@ class JournalEntry(AccountsController):
 		if not self.apply_tds or self.voucher_type not in ("Debit Note", "Credit Note"):
 			return
 
-		parties = [d.party for d in self.get("accounts") if d.party]
-		parties = list(set(parties))
+		party = None
+		party_type = None
+		party_row = None
+		party_account = None
 
-		if len(parties) > 1:
-			frappe.throw(_("Cannot apply TDS against multiple parties in one entry"))
+		for row in self.get("accounts"):
+			if row.party_type in ("Customer", "Supplier") and row.party:
+				if party and row.party != party:
+					frappe.throw(_("Cannot apply TDS against multiple parties in one entry"))
+
+				if not party:
+					party = row.party
+					party_type = row.party_type
+					party_account = row.account
+					party_row = row
+
+		if not party:
+			return
+
+		# debit or credit based on party type
+		dr_cr = "credit" if party_type == "Supplier" else "debit"
+		rev_dr_cr = "debit" if party_type == "Supplier" else "credit"
+
+		precision = self.precision(dr_cr, party_row)
 
 		account_type_map = get_account_type_map(self.company)
-		party_type = "supplier" if self.voucher_type == "Credit Note" else "customer"
-		doctype = "Purchase Invoice" if self.voucher_type == "Credit Note" else "Sales Invoice"
-		debit_or_credit = (
-			"debit_in_account_currency"
-			if self.voucher_type == "Credit Note"
-			else "credit_in_account_currency"
-		)
-		rev_debit_or_credit = (
-			"credit_in_account_currency"
-			if debit_or_credit == "debit_in_account_currency"
-			else "debit_in_account_currency"
+
+		# net total in company currency.
+		net_total = flt(
+			sum(
+				d.get(rev_dr_cr) - d.get(dr_cr)
+				for d in self.get("accounts")
+				if account_type_map.get(d.account) not in ("Tax", "Chargeable") and d.account != party_account
+			),
+			precision,
 		)
 
-		party_account = get_party_account(party_type.title(), parties[0], self.company)
-
-		net_total = sum(
-			d.get(debit_or_credit)
-			for d in self.get("accounts")
-			if account_type_map.get(d.account) not in ("Tax", "Chargeable")
-		)
-
-		party_amount = sum(
-			d.get(rev_debit_or_credit) for d in self.get("accounts") if d.account == party_account
-		)
+		# only apply tds if net total is positive
+		if net_total <= 0:
+			return
 
 		inv = frappe._dict(
 			{
-				party_type: parties[0],
-				"doctype": doctype,
+				"party_type": party_type,
+				"party": party,
+				"doctype": self.doctype,
 				"company": self.company,
 				"posting_date": self.posting_date,
-				"net_total": net_total,
+				"tax_withholding_net_total": net_total,
+				"base_tax_withholding_net_total": net_total,
+				"grand_total": net_total,
 			}
 		)
 
-		tax_withholding_details, advance_taxes, voucher_wise_amount = get_party_tax_withholding_details(
-			inv, self.tax_withholding_category
-		)
+		tax_details = get_party_tax_withholding_details(inv, self.tax_withholding_category)
 
-		if not tax_withholding_details:
+		if not tax_details:
 			return
 
-		accounts = []
-		for d in self.get("accounts"):
-			if d.get("account") == tax_withholding_details.get("account_head"):
-				d.update(
-					{
-						"account": tax_withholding_details.get("account_head"),
-						debit_or_credit: tax_withholding_details.get("tax_amount"),
-					}
-				)
+		tax_acc = tax_details.get("account_head")
+		acc_curr = get_account_currency(tax_acc)
+		comp_curr = frappe.get_cached_value("Company", self.company, "default_currency")
 
-			accounts.append(d.get("account"))
+		exch_rate = _get_exchange_rate(acc_curr, comp_curr, self.posting_date)
 
-			if d.get("account") == party_account:
-				d.update({rev_debit_or_credit: party_amount - tax_withholding_details.get("tax_amount")})
+		tax_amt_in_comp_curr = flt(tax_details.get("tax_amount"), precision)
+		tax_amt_in_acc_curr = flt(tax_amt_in_comp_curr / exch_rate, precision)
+		tax_amt_in_party_curr = flt(tax_amt_in_comp_curr / party_row.get("exchange_rate", 1), precision)
 
-		if not accounts or tax_withholding_details.get("account_head") not in accounts:
-			self.append(
+		# Update or create tax account row
+		tax_row = None
+
+		for row in self.get("accounts"):
+			if row.account == tax_acc:
+				tax_row = row
+				break
+
+		if not tax_row:
+			tax_row = self.append(
 				"accounts",
 				{
-					"account": tax_withholding_details.get("account_head"),
-					rev_debit_or_credit: tax_withholding_details.get("tax_amount"),
-					"against_account": parties[0],
+					"account": tax_acc,
+					"account_currency": acc_curr,
+					"exchange_rate": exch_rate,
+					"cost_center": tax_details.get("cost_center"),
+					"debit": 0,
+					"credit": 0,
+					"debit_in_account_currency": 0,
+					"credit_in_account_currency": 0,
 				},
 			)
 
-		to_remove = [
-			d
-			for d in self.get("accounts")
-			if not d.get(rev_debit_or_credit) and d.account == tax_withholding_details.get("account_head")
-		]
+		# TDS will always be credit
+		tax_row.update(
+			{
+				"credit": tax_amt_in_comp_curr,
+				"credit_in_account_currency": tax_amt_in_acc_curr,
+				"debit": 0,
+				"debit_in_account_currency": 0,
+			}
+		)
 
-		for d in to_remove:
-			self.remove(d)
+		# update party row
+		party_field = dr_cr
+
+		# sometime user may enter amount in opposite field as negative value
+		if not party_row.get(party_field):
+			party_field = rev_dr_cr
+			tax_amt_in_comp_curr *= -1
+			tax_amt_in_party_curr *= -1
+
+		# for customer amount will be added.
+		if dr_cr == "debit":
+			tax_amt_in_comp_curr *= -1
+			tax_amt_in_party_curr *= -1
+
+		party_field_in_acc_curr = f"{party_field}_in_account_currency"
+		party_amt_in_comp_curr = flt(party_row.get(party_field) - tax_amt_in_comp_curr, precision)
+		party_amt_in_acc_curr = flt(party_row.get(party_field_in_acc_curr) - tax_amt_in_party_curr, precision)
+
+		party_row.update(
+			{
+				party_field: party_amt_in_comp_curr,
+				party_field_in_acc_curr: party_amt_in_acc_curr,
+			}
+		)
+
+		# remove other tds rows if any
+		dup_rows = []
+		for row in self.get("accounts"):
+			if row.account == tax_acc and row != tax_row:
+				dup_rows.append(row)
+
+		for row in dup_rows:
+			self.remove(row)
+
+		# recalculate totals
+		self.set_amounts_in_company_currency()
+		self.set_total_debit_credit()
+		self.set_against_account()
 
 	def update_asset_value(self):
 		self.update_asset_on_depreciation()
@@ -1751,8 +1810,6 @@ def get_exchange_rate(
 	credit=None,
 	exchange_rate=None,
 ):
-	from erpnext.setup.utils import get_exchange_rate
-
 	account_details = frappe.get_cached_value(
 		"Account", account, ["account_type", "root_type", "account_currency", "company"], as_dict=1
 	)
@@ -1775,7 +1832,7 @@ def get_exchange_rate(
 		# The date used to retreive the exchange rate here is the date passed
 		# in as an argument to this function.
 		elif (not exchange_rate or flt(exchange_rate) == 1) and account_currency and posting_date:
-			exchange_rate = get_exchange_rate(account_currency, company_currency, posting_date)
+			exchange_rate = _get_exchange_rate(account_currency, company_currency, posting_date)
 	else:
 		exchange_rate = 1
 
